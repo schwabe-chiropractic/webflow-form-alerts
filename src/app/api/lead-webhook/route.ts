@@ -5,6 +5,60 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+type SlackTextRun = {
+  type: "text";
+  text: string;
+  style?: { bold: true };
+};
+
+// Keep labels bold and answers literal, including across longer messages.
+function makeSlackBlocks(runs: SlackTextRun[]) {
+  const groups: SlackTextRun[][] = [[]];
+  let groupLength = 0;
+  let totalLength = 0;
+  let shortened = false;
+
+  outer: for (const run of runs) {
+    for (const character of run.text) {
+      if (totalLength + character.length > 38_000) {
+        shortened = true;
+        break outer;
+      }
+      if (groupLength + character.length > 1400) {
+        groups.push([]);
+        groupLength = 0;
+      }
+      const group = groups[groups.length - 1];
+      const previous = group[group.length - 1];
+      if (previous && previous.style?.bold === run.style?.bold) {
+        previous.text += character;
+      } else {
+        group.push({ ...run, text: character });
+      }
+      groupLength += character.length;
+      totalLength += character.length;
+    }
+  }
+
+  const blocks = groups.filter((group) => group.length > 0).map((elements) => ({
+    type: "rich_text",
+    elements: [{ type: "rich_text_section", elements }],
+  }));
+  if (shortened) {
+    blocks.push({
+      type: "rich_text",
+      elements: [{
+        type: "rich_text_section",
+        elements: [{
+          type: "text",
+          text: "\n\n[Submission shortened; view the full submission in Webflow.]",
+        }],
+      }],
+    });
+  }
+  return blocks;
+}
+
 // Opening the endpoint in a browser checks that it is online.
 export async function GET() {
   return Response.json({ message: "Form alert endpoint is online." });
@@ -77,28 +131,29 @@ export async function POST(request: Request) {
   const formName = typeof event.payload.name === "string"
     ? event.payload.name.trim().slice(0, 200) || "Website form"
     : "Website form";
-    const formData = isObject(event.payload.data) ? event.payload.data : {};
-  const fieldLines = Object.entries(formData).map(([label, value]) => {
+  const sourceLabels: Record<string, string> = {
+    "6a9880576ec4624829beb2f5": "Schwabe Chiropractic website",
+    "6af279aed6486fe67bc927a1": "Colorado Shockwave (CSW) website",
+  };
+  const siteId = typeof event.payload.siteId === "string" ? event.payload.siteId : "";
+  const sourceLabel = sourceLabels[siteId] ?? "Unidentified website";
+  const formData = isObject(event.payload.data) ? event.payload.data : {};
+  const runs: SlackTextRun[] = [
+    { type: "text", text: `${sourceLabel}\n`, style: { bold: true } },
+    { type: "text", text: "New form submission\n" },
+    { type: "text", text: "Form: ", style: { bold: true } },
+    { type: "text", text: formName },
+  ];
+  for (const [label, value] of Object.entries(formData)) {
     const answer = value === null || value === ""
       ? "(not provided)"
-      : typeof value === "object" ? JSON.stringify(value) : String(value);
-    return `${label.replace(/[-_]/g, " ")}: ${answer}`;
-  });
-  const fullMessage = [
-    `New Webflow form submission received.\nForm: ${formName}`,
-    ...fieldLines,
-  ].join("\n\n");
-
-  // Keep unusually large submissions within Slack's message limits.
-  const message = fullMessage.length > 38_000
-    ? `${fullMessage.slice(0, 38_000).replace(/[\uD800-\uDBFF]$/, "")}\n\n[Submission shortened; view the full submission in Webflow.]`
-    : fullMessage;
-
-  // Split longer messages into sections while preserving emoji characters.
-  const blocks = (message.match(/[\s\S]{1,1400}/gu) ?? []).map((text) => ({
-    type: "section",
-    text: { type: "plain_text", text },
-  }));
+      : typeof value === "object" ? JSON.stringify(value) ?? "(not provided)" : String(value);
+    runs.push(
+      { type: "text", text: `\n\n${label.replace(/[-_]/g, " ")}: `, style: { bold: true } },
+      { type: "text", text: answer },
+    );
+  }
+  const blocks = makeSlackBlocks(runs);
 
   // Tell Webflow delivery succeeded only after Slack accepts the alert.
   try {
@@ -107,8 +162,8 @@ export async function POST(request: Request) {
       headers: { "Content-Type": "application/json" },
       signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
-        text: "New Webflow form submission received.",
-                blocks,
+        text: `New form submission — ${sourceLabel}`,
+        blocks,
       }),
     });
     if (!response.ok || (await response.text()).trim() !== "ok") {
