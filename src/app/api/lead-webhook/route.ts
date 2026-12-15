@@ -77,7 +77,28 @@ export async function POST(request: Request) {
   const formName = typeof event.payload.name === "string"
     ? event.payload.name.trim().slice(0, 200) || "Website form"
     : "Website form";
-  const message = `New Webflow form submission received.\nForm: ${formName}`;
+    const formData = isObject(event.payload.data) ? event.payload.data : {};
+  const fieldLines = Object.entries(formData).map(([label, value]) => {
+    const answer = value === null || value === ""
+      ? "(not provided)"
+      : typeof value === "object" ? JSON.stringify(value) : String(value);
+    return `${label.replace(/[-_]/g, " ")}: ${answer}`;
+  });
+  const fullMessage = [
+    `New Webflow form submission received.\nForm: ${formName}`,
+    ...fieldLines,
+  ].join("\n\n");
+
+  // Keep unusually large submissions within Slack's message limits.
+  const message = fullMessage.length > 38_000
+    ? `${fullMessage.slice(0, 38_000).replace(/[\uD800-\uDBFF]$/, "")}\n\n[Submission shortened; view the full submission in Webflow.]`
+    : fullMessage;
+
+  // Split longer messages into sections while preserving emoji characters.
+  const blocks = (message.match(/[\s\S]{1,1400}/gu) ?? []).map((text) => ({
+    type: "section",
+    text: { type: "plain_text", text },
+  }));
 
   // Tell Webflow delivery succeeded only after Slack accepts the alert.
   try {
@@ -87,7 +108,7 @@ export async function POST(request: Request) {
       signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
         text: "New Webflow form submission received.",
-        blocks: [{ type: "section", text: { type: "plain_text", text: message } }],
+                blocks,
       }),
     });
     if (!response.ok || (await response.text()).trim() !== "ok") {
